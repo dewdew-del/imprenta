@@ -217,7 +217,7 @@ class IppClient {
 
   Future<Map<String, List<Object?>>> jobStatus(int jobId) async => _check(await send(Op.getJobAttributes, extra: [
         IppAttr(Tag.integer, 'job-id', [jobId]),
-        IppAttr(Tag.keyword, 'requested-attributes', ['job-state', 'job-state-reasons', 'job-impressions-completed']),
+        IppAttr(Tag.keyword, 'requested-attributes', ['job-state', 'job-state-reasons', 'job-impressions-completed', 'job-media-sheets-completed', 'job-k-octets', 'job-k-octets-processed']),
       ])).group(Tag.job);
 
   /// IDs of this app's unfinished jobs (requesting-user-name "imprenta"), never other people's.

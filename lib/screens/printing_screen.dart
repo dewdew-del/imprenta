@@ -50,6 +50,8 @@ class _PrintingScreenState extends State<PrintingScreen> {
   static const _states = {3: 'Waiting', 4: 'Held', 5: 'Printing', 6: 'Stopped', 7: 'Cancelled', 8: 'Failed', 9: 'Done'};
 
   int finishingPolls = 0;
+  int sentBytes = 0;
+  Duration? answerTime;
 
   @override
   void initState() {
@@ -102,7 +104,10 @@ class _PrintingScreenState extends State<PrintingScreen> {
       }
       if (!mounted) return;
       setState(() { title = 'Sending'; detail = null; });
-      final id = await ipp.printJob(doc.toBytes(),
+      final body = doc.toBytes();
+      sentBytes = body.length;
+      final clock = Stopwatch()..start();
+      final id = await ipp.printJob(body,
           format: 'image/pwg-raster',
           name: widget.jobName,
           jobAttrs: [
@@ -112,6 +117,7 @@ class _PrintingScreenState extends State<PrintingScreen> {
             IppAttr(Tag.keyword, 'print-color-mode', [widget.color ? 'color' : 'monochrome']),
             IppAttr(Tag.enumeration, 'print-quality', [widget.quality]),
           ]);
+      answerTime = clock.elapsed;
       _sentThisSession.add(id);
       // Cancel (or leaving the screen) during upload: the job id only exists now, so cancel it now.
       if (cancelled || !mounted) {
@@ -145,6 +151,7 @@ class _PrintingScreenState extends State<PrintingScreen> {
         detail = [...reasons, ...pReasons].join(' · ');
         if (state >= 7 && !finishing) {
           finished = true;
+          detail = _report(job, reasons);
           poll?.cancel();
           _release();
         }
@@ -161,6 +168,17 @@ class _PrintingScreenState extends State<PrintingScreen> {
         setState(() => detail = friendlyError(e));
       }
     }
+  }
+
+  // What the app sent vs what the printer says it got and printed: shows where pages go missing.
+  String _report(Map<String, List<Object?>> job, List<String> reasons) {
+    final expected = widget.pageCount * widget.copies;
+    String v(String k) => job[k]?.first?.toString() ?? '?';
+    return 'Sent ${widget.pageCount} page${widget.pageCount == 1 ? '' : 's'} × ${widget.copies} '
+        '(${(sentBytes / 1024).round()} KB, answer in ${answerTime?.inSeconds ?? '?'} s). '
+        'Printer: ${v('job-impressions-completed')}/$expected printed, '
+        'got ${v('job-k-octets-processed')} of ${v('job-k-octets')} KB'
+        '${reasons.isEmpty ? '' : ' · ${reasons.join(', ')}'}';
   }
 
   String? _warning(List<String> reasons) {
