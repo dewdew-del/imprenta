@@ -34,6 +34,7 @@ class MainActivity : FlutterActivity() {
                 "disconnect" -> { disconnect(); result.success(null) }
                 "getNetworkInfo" -> result.success(info())
                 "post" -> post(call.argument<String>("url")!!, call.argument<ByteArray>("body")!!, result)
+                "keepAlive" -> { setKeepAlive(call.arguments as Boolean); result.success(null) }
                 else -> result.notImplemented()
             }
         }
@@ -161,6 +162,7 @@ class MainActivity : FlutterActivity() {
 
     // Dart sockets didn't follow bindProcessToNetwork on a real phone, so IPP goes through the joined Network here.
     private fun post(url: String, body: ByteArray, result: MethodChannel.Result) {
+        uploads++
         Thread {
             try {
                 val u = URL(url)
@@ -179,9 +181,18 @@ class MainActivity : FlutterActivity() {
                 val code = c.responseCode
                 val bytes = (if (code < 400) c.inputStream else c.errorStream)?.use { it.readBytes() } ?: ByteArray(0)
                 c.disconnect()
-                main.post { if (code == 200) result.success(bytes) else result.error("HTTP", "HTTP $code from printer", null) }
+                main.post {
+                    uploads--
+                    // App was closed mid-print: Dart is gone and can't release the service, so do it here.
+                    if (isDestroyed && uploads == 0) setKeepAlive(false)
+                    if (code == 200) result.success(bytes) else result.error("HTTP", "HTTP $code from printer", null)
+                }
             } catch (e: Exception) {
-                main.post { result.error("NETWORK", "${e.javaClass.simpleName}: ${e.message}", null) }
+                main.post {
+                    uploads--
+                    if (isDestroyed && uploads == 0) setKeepAlive(false)
+                    result.error("NETWORK", "${e.javaClass.simpleName}: ${e.message}", null)
+                }
             }
         }.start()
     }
@@ -200,7 +211,22 @@ class MainActivity : FlutterActivity() {
         return mapOf("connected" to (network != null), "gateway" to gateway, "phoneIp" to ip)
     }
 
-    override fun onDestroy() { disconnect(); super.onDestroy() }
+    // Foreground service while printing, so leaving or closing the app doesn't cut the job off.
+    private var keepingAlive = false
+    private var uploads = 0
+    private fun setKeepAlive(on: Boolean) {
+        if (on == keepingAlive) return
+        keepingAlive = on
+        val i = Intent(this, PrintService::class.java)
+        if (on) { if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i) } else stopService(i)
+    }
+
+    // Mid-print, keep the printer network: the upload thread is still using it.
+    // Closed while still preparing (nothing sent yet): nothing will finish, so drop the notification too.
+    override fun onDestroy() {
+        if (uploads == 0) { setKeepAlive(false); disconnect() }
+        super.onDestroy()
+    }
 
     companion object { private const val PICK = 4711 }
 }

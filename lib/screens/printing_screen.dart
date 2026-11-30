@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import '../ipp/ipp.dart';
 import '../models/paper_size.dart';
 import '../print/errors.dart';
+import 'connect_screen.dart' show wifi;
 import '../print/pwg_raster.dart';
 import '../theme.dart';
 
@@ -51,14 +52,18 @@ class _PrintingScreenState extends State<PrintingScreen> {
   @override
   void initState() {
     super.initState();
+    _keepAlive(true); // "Printing" notification: stops Android freezing the app mid-job in the background
     _run();
   }
 
   @override
   void dispose() {
     poll?.cancel();
+    _keepAlive(false);
     super.dispose();
   }
+
+  static void _keepAlive(bool on) => wifi.invokeMethod('keepAlive', on).catchError((_) {});
 
   Future<void> _run() async {
     try {
@@ -130,6 +135,7 @@ class _PrintingScreenState extends State<PrintingScreen> {
         if (state >= 7) {
           finished = true;
           poll?.cancel();
+          _keepAlive(false);
         }
       });
     } catch (e) {
@@ -138,6 +144,7 @@ class _PrintingScreenState extends State<PrintingScreen> {
       if (!mounted) return;
       if (++failedPolls >= 5) {
         poll?.cancel();
+        _keepAlive(false);
         setState(() { title = 'Check the printer'; detail = "Lost track of this print. ${friendlyError(e)}"; finished = true; });
       } else {
         setState(() => detail = friendlyError(e));
@@ -156,6 +163,7 @@ class _PrintingScreenState extends State<PrintingScreen> {
 
   void _fail(String msg) {
     poll?.cancel();
+    _keepAlive(false);
     // A timeout means the printer got the job but never answered: it can still come out.
     final unsure = msg.startsWith(slowPrinterMessage);
     if (mounted) setState(() { title = unsure ? 'Check the printer' : 'Not printed'; detail = msg; finished = true; });
