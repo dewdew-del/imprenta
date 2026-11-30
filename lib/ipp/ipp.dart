@@ -198,6 +198,11 @@ class IppClient {
 
   static const _channel = MethodChannel('imprenta/wifi');
 
+  /// URL and request body for "what state is the printer in", so Android can keep checking after the app closes.
+  (String, Uint8List) printerStateRequest() => ('http://$host:631$path', encodeRequest(Op.getPrinterAttributes, 1, {
+        Tag.operation: [..._opAttrs(), IppAttr(Tag.keyword, 'requested-attributes', ['printer-state'])],
+      }));
+
   Future<IppResponse> getPrinterAttributes([List<String> which = const ['all', 'media-col-database']]) =>
       send(Op.getPrinterAttributes, extra: [IppAttr(Tag.keyword, 'requested-attributes', which)]);
 

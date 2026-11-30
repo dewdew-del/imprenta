@@ -49,21 +49,28 @@ class _PrintingScreenState extends State<PrintingScreen> {
   // job-state enum (RFC 8011)
   static const _states = {3: 'Waiting', 4: 'Held', 5: 'Printing', 6: 'Stopped', 7: 'Cancelled', 8: 'Failed', 9: 'Done'};
 
+  int finishingPolls = 0;
+
   @override
   void initState() {
     super.initState();
-    _keepAlive(true); // "Printing" notification: stops Android freezing the app mid-job in the background
+    // "Printing" notification: stops Android freezing the app mid-job in the background. Android also
+    // gets a printer-state request so it can wait for the last page by itself if the app is closed.
+    final (url, body) = ipp.printerStateRequest();
+    wifi.invokeMethod('keepAlive', {'url': url, 'body': body}).catchError((_) {});
     _run();
   }
 
   @override
   void dispose() {
     poll?.cancel();
-    _keepAlive(false);
+    // Left the screen while the printer is still going: let Android wait for the last page, else stop now.
+    (jobId != null && !finished ? _finishInBackground() : _release());
     super.dispose();
   }
 
-  static void _keepAlive(bool on) => wifi.invokeMethod('keepAlive', on).catchError((_) {});
+  static Future<void> _release() => wifi.invokeMethod('release').catchError((_) {});
+  static Future<void> _finishInBackground() => wifi.invokeMethod('finishInBackground').catchError((_) {});
 
   Future<void> _run() async {
     try {
@@ -124,18 +131,22 @@ class _PrintingScreenState extends State<PrintingScreen> {
       final job = await ipp.jobStatus(jobId!);
       final state = job['job-state']?.first as int? ?? 0;
       final reasons = (job['job-state-reasons'] ?? []).whereType<String>().where((r) => r != 'none').toList();
-      final printer = (await ipp.getPrinterAttributes(['printer-state-reasons'])).group(Tag.printer);
+      final printer = (await ipp.getPrinterAttributes(['printer-state', 'printer-state-reasons'])).group(Tag.printer);
+      final busy = printer['printer-state']?.first == 4;
       final pReasons = (printer['printer-state-reasons'] ?? []).whereType<String>().where((r) => r != 'none').toList();
       if (!mounted) return;
       failedPolls = 0;
+      // The printer calls a job "completed" once it has all the pages, while the last one may still be
+      // printing. Only say Done once the printer is idle again (or after 3 min, if someone else's job keeps it busy).
+      final finishing = state == 9 && busy && ++finishingPolls < 90;
       setState(() {
-        title = _states[state] ?? 'Printing';
+        title = finishing ? 'Finishing' : _states[state] ?? 'Printing';
         warning = _warning(pReasons);
         detail = [...reasons, ...pReasons].join(' · ');
-        if (state >= 7) {
+        if (state >= 7 && !finishing) {
           finished = true;
           poll?.cancel();
-          _keepAlive(false);
+          _release();
         }
       });
     } catch (e) {
@@ -144,7 +155,7 @@ class _PrintingScreenState extends State<PrintingScreen> {
       if (!mounted) return;
       if (++failedPolls >= 5) {
         poll?.cancel();
-        _keepAlive(false);
+        _finishInBackground(); // the printer may still be printing: keep the connection until it's idle
         setState(() { title = 'Check the printer'; detail = "Lost track of this print. ${friendlyError(e)}"; finished = true; });
       } else {
         setState(() => detail = friendlyError(e));
@@ -163,9 +174,9 @@ class _PrintingScreenState extends State<PrintingScreen> {
 
   void _fail(String msg) {
     poll?.cancel();
-    _keepAlive(false);
-    // A timeout means the printer got the job but never answered: it can still come out.
+    // A timeout means the printer got the job but never answered: it can still come out, so keep the connection.
     final unsure = msg.startsWith(slowPrinterMessage);
+    unsure ? _finishInBackground() : _release();
     if (mounted) setState(() { title = unsure ? 'Check the printer' : 'Not printed'; detail = msg; finished = true; });
   }
 

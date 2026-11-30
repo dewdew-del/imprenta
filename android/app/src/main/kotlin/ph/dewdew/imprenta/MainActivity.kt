@@ -34,7 +34,14 @@ class MainActivity : FlutterActivity() {
                 "disconnect" -> { disconnect(); result.success(null) }
                 "getNetworkInfo" -> result.success(info())
                 "post" -> post(call.argument<String>("url")!!, call.argument<ByteArray>("body")!!, result)
-                "keepAlive" -> { setKeepAlive(call.arguments as Boolean); result.success(null) }
+                "keepAlive" -> {
+                    watchUrl = call.argument<String>("url")
+                    watchBody = call.argument<ByteArray>("body")
+                    printGen++ // a new print: any background wait for the previous one must not end this one
+                    setKeepAlive(true); result.success(null)
+                }
+                "release" -> { setKeepAlive(false); result.success(null) }
+                "finishInBackground" -> { finishInBackground(); result.success(null) }
                 else -> result.notImplemented()
             }
         }
@@ -167,9 +174,7 @@ class MainActivity : FlutterActivity() {
             try {
                 val u = URL(url)
                 // A WiFi joined outside the app (no internet) isn't the default network, so pick it explicitly.
-                val net = network ?: cm.allNetworks.firstOrNull {
-                    cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
-                }
+                val net = network ?: wifiNetwork()
                 val c = (net?.openConnection(u) ?: u.openConnection()) as HttpURLConnection
                 c.connectTimeout = 8000
                 c.readTimeout = 180000 // printers may answer Print-Job only after taking in the whole job
@@ -183,14 +188,11 @@ class MainActivity : FlutterActivity() {
                 c.disconnect()
                 main.post {
                     uploads--
-                    // App was closed mid-print: Dart is gone and can't release the service, so do it here.
-                    if (isDestroyed && uploads == 0) setKeepAlive(false)
                     if (code == 200) result.success(bytes) else result.error("HTTP", "HTTP $code from printer", null)
                 }
             } catch (e: Exception) {
                 main.post {
                     uploads--
-                    if (isDestroyed && uploads == 0) setKeepAlive(false)
                     result.error("NETWORK", "${e.javaClass.simpleName}: ${e.message}", null)
                 }
             }
@@ -213,7 +215,8 @@ class MainActivity : FlutterActivity() {
 
     // Foreground service while printing, so leaving or closing the app doesn't cut the job off.
     private var keepingAlive = false
-    private var uploads = 0
+    @Volatile private var uploads = 0
+    @Volatile private var printGen = 0
     private fun setKeepAlive(on: Boolean) {
         if (on == keepingAlive) return
         keepingAlive = on
@@ -222,10 +225,62 @@ class MainActivity : FlutterActivity() {
     }
 
     // Mid-print, keep the printer network: the upload thread is still using it.
-    // Closed while still preparing (nothing sent yet): nothing will finish, so drop the notification too.
+    // App closed during a print: Dart is gone, so Android waits for the printer itself (connection and
+    // notification stay up). Closed while still preparing, nothing was sent: finishInBackground ends at once.
     override fun onDestroy() {
-        if (uploads == 0) { setKeepAlive(false); disconnect() }
+        if (keepingAlive) finishInBackground() else disconnect()
         super.onDestroy()
+    }
+
+    private var watchUrl: String? = null
+    private var watchBody: ByteArray? = null
+    private var watching = false
+
+    // Keeps the printer connection and "Printing" notification until the upload is done and the printer is
+    // idle again: the printer reports a job "completed" while the last page can still be printing, and
+    // dropping its WiFi then cuts that page.
+    private fun finishInBackground() {
+        if (!keepingAlive || watching) return
+        watching = true
+        val gen = printGen
+        val url = watchUrl
+        val body = watchBody
+        Thread {
+            var idleChecks = 0
+            for (i in 0 until 200) { // ~10 min at most
+                Thread.sleep(3000)
+                if (gen != printGen) break
+                if (uploads > 0) continue
+                if (url == null || body == null || printerState(url, body)?.let { it != 4 } != false) {
+                    // No upload and nothing printing (or can't ask): wait one more check, then stop.
+                    if (++idleChecks >= 2) break
+                } else idleChecks = 0
+            }
+            main.post {
+                watching = false
+                if (gen != printGen) return@post // a newer print owns the notification now
+                setKeepAlive(false)
+                if (isDestroyed) disconnect()
+            }
+        }.start()
+    }
+
+    // printer-state from a Get-Printer-Attributes reply: tag 0x23, name "printer-state", 4-byte value.
+    private fun printerState(url: String, body: ByteArray): Int? = runCatching {
+        val u = URL(url)
+        val c = ((network ?: wifiNetwork())?.openConnection(u) ?: u.openConnection()) as HttpURLConnection
+        c.connectTimeout = 5000; c.readTimeout = 8000; c.doOutput = true; c.requestMethod = "POST"
+        c.setRequestProperty("Content-Type", "application/ipp")
+        c.outputStream.use { it.write(body) }
+        val r = c.inputStream.use { it.readBytes() }
+        c.disconnect()
+        val key = byteArrayOf(0x23, 0, 13) + "printer-state".toByteArray() + byteArrayOf(0, 4)
+        val at = (0..r.size - key.size - 4).first { i -> key.indices.all { r[i + it] == key[it] } } + key.size
+        ((r[at].toInt() and 0xff) shl 24) or ((r[at + 1].toInt() and 0xff) shl 16) or ((r[at + 2].toInt() and 0xff) shl 8) or (r[at + 3].toInt() and 0xff)
+    }.getOrNull()
+
+    private fun wifiNetwork() = cm.allNetworks.firstOrNull {
+        cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
     }
 
     companion object { private const val PICK = 4711 }
